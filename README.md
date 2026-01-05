@@ -1,2 +1,2 @@
-# SLM-Trial
-POC For trying troubleshooting by training SLM on KB data
+# VertexSearch-trail
+POC For trying troubleshooting by using vertex search on KB data
