@@ -4,11 +4,29 @@ from pydantic import BaseModel, Field
 
 
 class QueryRequest(BaseModel):
-    """Request model for querying documents with conversational support."""
+    """Request model for querying documents."""
     question: str = Field(..., description="The question to ask about the documents")
     session_id: Optional[str] = Field(None, description="Session ID for conversation continuity")
-    max_results: int = Field(default=5, ge=1, le=20, description="Maximum number of results to return")
-    enforce_citations: bool = Field(default=True, description="Enforce citation requirement (no hallucination)")
+    max_results: int = Field(default=5, ge=1, le=5, description="Maximum number of document sources")
+
+
+class SourceBlock(BaseModel):
+    """Source-separated answer block."""
+    document_title: str = Field(..., description="Document title")
+    section: str = Field("", description="Section header")
+    page: Optional[int] = Field(None, description="Page number")
+    content: str = Field(..., description="Answer content with inline citations")
+    relevance_score: float = Field(..., description="Relevance score")
+    chunks_used: List[str] = Field(default_factory=list, description="Chunk IDs used")
+
+
+class QueryResponse(BaseModel):
+    """Response model with source-separated blocks."""
+    sources: List[SourceBlock] = Field(default_factory=list, description="Source-separated answer blocks")
+    session_id: str = Field(..., description="Session ID")
+    query: str = Field(..., description="Original query")
+    response_time_ms: int = Field(..., description="Response time in milliseconds")
+    no_info_sources: List[str] = Field(default_factory=list, description="Documents with no relevant info")
 
 
 class Citation(BaseModel):
@@ -16,17 +34,6 @@ class Citation(BaseModel):
     source_title: str = Field(..., description="Title of the source document")
     source_uri: str = Field(..., description="URI of the source document")
     excerpt: Optional[str] = Field(None, description="Relevant excerpt from the source")
-
-
-class QueryResponse(BaseModel):
-    """Response model for query results with grounding and escalation support."""
-    answer: str = Field(..., description="The AI-generated answer")
-    citations: List[Citation] = Field(default_factory=list, description="List of citations from knowledge base")
-    found_answer: bool = Field(..., description="Whether an answer was found in the documents")
-    response_time_ms: int = Field(..., description="Response time in milliseconds")
-    session_id: str = Field(..., description="Session ID for conversation continuity")
-    needs_escalation: bool = Field(default=False, description="Whether to escalate to human specialist")
-    has_citations: bool = Field(..., description="Whether response includes citations (grounding validation)")
 
 
 class UploadResponse(BaseModel):

@@ -19,7 +19,8 @@ class Config:
     def __init__(self):
         """Initialize configuration and validate required variables."""
         self._project_id = os.getenv("GCP_PROJECT_ID")
-        self._location = os.getenv("GCP_LOCATION")  # Can be "global", region name, or numeric location ID
+        self._location = os.getenv("GCP_LOCATION")  # For Vertex AI Search (can be "global")
+        self._gemini_location = os.getenv("GEMINI_LOCATION", "us-central1")  # For Gemini models (must be a region)
         self._data_store_id = os.getenv("VERTEX_DATA_STORE_ID")
         self._bucket_name = os.getenv("GCS_BUCKET_NAME")
         self._credentials_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
@@ -114,8 +115,13 @@ class Config:
     
     @property
     def location(self) -> str:
-        """GCP location (can be 'global', region name, or numeric location ID)."""
+        """GCP location for Vertex AI Search (can be 'global', region name, or numeric location ID)."""
         return self._location
+    
+    @property
+    def gemini_location(self) -> str:
+        """GCP location for Gemini models (must be a region like 'us-central1', NOT 'global')."""
+        return self._gemini_location
     
     @property
     def data_store_id(self) -> str:

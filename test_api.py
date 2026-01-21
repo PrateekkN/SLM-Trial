@@ -1,4 +1,4 @@
-"""Simple test script for the MVP chatbot API."""
+"""Test script for NotebookLM-style RAG chatbot API."""
 import requests
 import sys
 import json
@@ -25,99 +25,63 @@ def test_health():
         return False
 
 
-def test_upload(file_path):
-    """Test upload endpoint."""
-    print(f"\nTesting /upload endpoint with {file_path}...")
-    try:
-        with open(file_path, 'rb') as f:
-            files = {'file': (file_path, f, 'application/pdf')}
-            response = requests.post(f"{BASE_URL}/upload", files=files)
-        print(f"Status: {response.status_code}")
-        print(f"Response: {json.dumps(response.json(), indent=2)}")
-        return response.status_code == 200
-    except Exception as e:
-        print(f"Error: {e}")
-        return False
-
-
 def test_query(question, session_id=None):
-    """Test query endpoint with conversational support."""
-    print(f"\nTesting /query endpoint with question: {question}")
+    """Test query endpoint with source-separated responses."""
+    print(f"\nQuery: {question}")
     if session_id:
-        print(f"Using session ID: {session_id}")
+        print(f"Session ID: {session_id}")
     try:
         data = {
             "question": question,
-            "max_results": 5,
-            "enforce_citations": True
+            "max_results": 5
         }
         if session_id:
             data["session_id"] = session_id
             
-        response = requests.post(f"{BASE_URL}/query", json=data)
-        print(f"Status: {response.status_code}")
+        response = requests.post(f"{BASE_URL}/query", json=data, timeout=120)
         result = response.json()
-        print(f"Response: {json.dumps(result, indent=2)}")
         
-        # Highlight grounding status
-        if result.get("needs_escalation"):
-            print("\n⚠️  ESCALATION NEEDED: No citations found")
-        elif result.get("has_citations"):
-            print(f"\n✅ GROUNDED: {len(result.get('citations', []))} citations found")
+        print(f"Response time: {result.get('response_time_ms')}ms")
+        print(f"Sources found: {len(result.get('sources', []))}")
+        
+        # Display each source with full content
+        for i, source in enumerate(result.get('sources', []), 1):
+            print("\n" + "=" * 60)
+            print(f"SOURCE {i}: {source['document_title']}")
+            print(f"Section: {source['section'] or 'N/A'}")
+            print(f"Chunks used: {', '.join(source['chunks_used'])}")
+            print("-" * 60)
+            print(source['content'])
+            print("=" * 60)
+        
+        if result.get('no_info_sources'):
+            print(f"\nDocuments with no relevant info: {', '.join(result.get('no_info_sources'))}")
         
         return response.status_code == 200, result.get("session_id")
+    except requests.exceptions.Timeout:
+        print("Error: Request timed out (>120s)")
+        return False, None
     except Exception as e:
         print(f"Error: {e}")
         return False, None
-
-
-def test_documents():
-    """Test documents endpoint."""
-    print("\nTesting /documents endpoint...")
-    try:
-        response = requests.get(f"{BASE_URL}/documents")
-        print(f"Status: {response.status_code}")
-        print(f"Response: {json.dumps(response.json(), indent=2)}")
-        return response.status_code == 200
-    except Exception as e:
-        print(f"Error: {e}")
-        return False
 
 
 
 
 if __name__ == "__main__":
     print("=" * 60)
-    print("API Test Script")
+    print("Grounded Knowledge Chatbot - Single Query Test")
     print("=" * 60)
     
     if not test_health():
-        print("\n❌ Health check failed. Make sure the server is running.")
+        print("\nHealth check failed. Make sure the server is running.")
         sys.exit(1)
     
-    print("\n✅ Health check passed!")
+    print("Server is healthy.\n")
     
-    test_documents()
+    # Test single query
+    question = sys.argv[1] if len(sys.argv) > 1 else "How do I troubleshoot motor issues?"
+    test_query(question)
     
-    if len(sys.argv) > 1:
-        file_path = sys.argv[1]
-        test_upload(file_path)
-    
-    session_id = None
-    if len(sys.argv) > 2:
-        question = sys.argv[2]
-        success, session_id = test_query(question)
-        
-        if success and session_id:
-            print("\n" + "=" * 60)
-            print("Testing follow-up...")
-            print("=" * 60)
-            follow_up = "Can you provide more details?"
-            test_query(follow_up, session_id=session_id)
-    else:
-        success, session_id = test_query("What is this document about?")
-    
-    print("\n" + "=" * 60)
-    print("Tests completed!")
-    print("=" * 60)
+    print("\nDone.")
 

@@ -1,25 +1,20 @@
-"""FastAPI application for MVP AI chatbot."""
+"""FastAPI application implementing NotebookLM-style RAG architecture."""
 import time
 import logging
 import uuid
 from contextlib import asynccontextmanager
-from typing import Dict
-from fastapi import FastAPI, UploadFile, File, HTTPException, Request
+from collections import defaultdict
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from config import config
-from models.schemas import (
-    QueryRequest,
-    QueryResponse,
-    Citation,
-    UploadResponse,
-    HealthResponse,
-    DocumentsResponse,
-    DocumentInfo
-)
-from services.vertex_ai import VertexAIService
-from services.storage import StorageService
+from models.schemas import QueryRequest, QueryResponse, SourceBlock
+from services.session_manager import SessionManager
+from services.query_rewriter import QueryRewriter
+from services.retriever import Retriever
+from services.generator import Generator
+from services.post_processor import PostProcessor
 
 # Configure logging
 logging.basicConfig(
@@ -31,27 +26,28 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Initialize services
-vertex_ai_service: VertexAIService = None
-storage_service: StorageService = None
+session_manager: SessionManager = None
+query_rewriter: QueryRewriter = None
+retriever: Retriever = None
+generator: Generator = None
+post_processor: PostProcessor = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown events."""
-    global vertex_ai_service, storage_service
+    global session_manager, query_rewriter, retriever, generator, post_processor
     
-    # Startup
     logger.info("Starting application...")
     
     try:
-        # Credentials are already set up in config.py
-        # Initialize services
-        vertex_ai_service = VertexAIService()
-        # GCS not needed - documents come from Firestore
-        storage_service = None
+        session_manager = SessionManager()
+        query_rewriter = QueryRewriter()
+        retriever = Retriever()
+        generator = Generator()
+        post_processor = PostProcessor()
         
         logger.info("Application started successfully")
-        logger.info("Using Firestore for documents (GCS not required)")
         
     except Exception as e:
         logger.error(f"Failed to initialize services: {str(e)}")
@@ -59,15 +55,14 @@ async def lifespan(app: FastAPI):
     
     yield
     
-    # Shutdown
     logger.info("Shutting down application...")
 
 
 # Create FastAPI app
 app = FastAPI(
-    title="MVP AI Chatbot",
-    description="Minimal AI chatbot using Google Vertex AI Search",
-    version="1.0.0",
+    title="Grounded Knowledge Chatbot",
+    description="NotebookLM-style RAG with source-separated answers",
+    version="2.0.0",
     lifespan=lifespan
 )
 
@@ -116,150 +111,126 @@ async def global_exception_handler(request: Request, exc: Exception):
     )
 
 
-@app.get("/health", response_model=HealthResponse)
+@app.get("/health")
 async def health_check():
-    """
-    Health check endpoint.
-    Checks if Vertex AI is accessible.
-    GCS is not used - documents come from Firestore.
-    """
-    try:
-        # Immediate response - don't block
-        vertex_connected = vertex_ai_service is not None
-        
-        # If service exists, it's initialized (startup would have failed otherwise)
-        status = "healthy" if vertex_connected else "degraded"
-        
-        return HealthResponse(
-            status=status,
-            vertex_ai_connected=vertex_connected,
-            gcs_connected=False  # GCS not used - documents from Firestore
-        )
-        
-    except Exception as e:
-        logger.error(f"Health check error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Health check failed: {str(e)}")
-
-
-@app.post("/upload", response_model=UploadResponse)
-async def upload_document(file: UploadFile = File(...)):
-    """
-    Upload endpoint - not used in MVP.
-    Documents come from Firestore, not manual uploads.
-    
-    Args:
-        file: PDF file (not used in MVP)
-        
-    Returns:
-        Error - use Firestore for document management
-    """
-    raise HTTPException(
-        status_code=400, 
-        detail="Manual uploads not supported in MVP. Documents are managed through Firestore and sync automatically to Vertex AI."
-    )
-    
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="No file provided")
-    
-    try:
-        # Upload to GCS
-        logger.info(f"Uploading file: {file.filename}")
-        gcs_uri = storage_service.upload_file(file)
-        logger.info(f"File uploaded to GCS: {gcs_uri}")
-        
-        # Import into Vertex AI
-        logger.info(f"Importing document to Vertex AI: {gcs_uri}")
-        import_result = vertex_ai_service.import_documents(gcs_uri)
-        logger.info(f"Document imported successfully: {gcs_uri}")
-        
-        return UploadResponse(
-            filename=file.filename,
-            gcs_uri=gcs_uri,
-            status="success",
-            message=import_result.get("message", "Document uploaded and imported successfully")
-        )
-        
-    except ValueError as e:
-        logger.error(f"Validation error during upload: {str(e)}")
-        raise HTTPException(status_code=400, detail=str(e))
-    except RuntimeError as e:
-        logger.error(f"Runtime error during upload: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
-    except Exception as e:
-        logger.error(f"Unexpected error during upload: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
+    """Health check endpoint."""
+    return {
+        "status": "healthy",
+        "services": {
+            "session_manager": session_manager is not None,
+            "query_rewriter": query_rewriter is not None,
+            "retriever": retriever is not None,
+            "generator": generator is not None
+        }
+    }
 
 
 @app.post("/query", response_model=QueryResponse)
 async def query_documents(request: QueryRequest):
-    """Query with grounding and citation enforcement."""
+    """Query with NotebookLM-style source-separated answers.
+    
+    Pipeline:
+    1. Rewrite query (for conversational context)
+    2. Retrieve chunks from Vertex AI Search (already ranked by semantic similarity)
+    3. Group chunks by document
+    4. Generate answer per document (isolated to prevent mixing)
+    5. Validate citations and return
+    """
     if not request.question or not request.question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty")
     
     start_time = time.time()
+    session_id = request.session_id or str(uuid.uuid4())
     
     try:
-        result = vertex_ai_service.query_documents(
-            question=request.question,
-            session_id=request.session_id,
-            max_results=request.max_results,
-            enforce_citations=request.enforce_citations
-        )
+        # Step 0: Query Rewriting (for conversational context)
+        history = session_manager.get_history(session_id, limit=3)
+        rewritten_query = query_rewriter.rewrite(request.question, history)
+        logger.info(f"Rewritten query: {rewritten_query}")
+        
+        # Step 1: Retrieve chunks (Vertex AI Search returns ranked by semantic similarity)
+        chunks = retriever.retrieve(rewritten_query, max_results=10)
+        if not chunks:
+            return QueryResponse(
+                sources=[],
+                session_id=session_id,
+                query=request.question,
+                response_time_ms=int((time.time() - start_time) * 1000),
+                no_info_sources=[]
+            )
+        
+        logger.info(f"Retrieved {len(chunks)} chunks (ranked by Vertex AI semantic similarity)")
+        
+        # Step 2: Group by document
+        # Vertex AI already ranked by relevance, no score filtering needed
+        doc_groups = defaultdict(list)
+        for chunk in chunks:
+            doc_groups[chunk['document_id']].append(chunk)
+        
+        logger.info(f"Grouped into {len(doc_groups)} documents")
+        
+        # Step 3: Generate answer per document (isolated generation)
+        sources = []
+        no_info_sources = []
+        
+        for doc_id, doc_chunks in list(doc_groups.items())[:request.max_results]:
+            doc_title = doc_chunks[0]['document_title']
+            doc_section = doc_chunks[0]['section']
+            doc_page = doc_chunks[0].get('page')
+            
+            # Best rank = lowest relevance_rank (1 = most relevant)
+            best_rank = min(c.get('relevance_rank', 999) for c in doc_chunks)
+            
+            # Generate answer for this document only
+            answer = generator.generate(
+                document_id=doc_id,
+                document_title=doc_title,
+                chunks=doc_chunks,
+                query=request.question,
+                history=history
+            )
+            
+            # Step 4: Post-process (citation validation)
+            validated_answer = post_processor.validate_citations(answer)
+            
+            if validated_answer == "NO_INFO":
+                no_info_sources.append(doc_title)
+            else:
+                sources.append(SourceBlock(
+                    document_title=doc_title,
+                    section=doc_section,
+                    page=doc_page,
+                    content=validated_answer,
+                    relevance_score=round(1.0 / best_rank, 2),  # Convert rank to score (1->1.0, 2->0.5, etc.)
+                    chunks_used=[c['chunk_id'] for c in doc_chunks]
+                ))
+        
+        # Sort by relevance (higher score = better)
+        sources.sort(key=lambda x: x.relevance_score, reverse=True)
+        
+        # Store in session history
+        if sources:
+            session_manager.add_exchange(
+                session_id=session_id,
+                question=request.question,
+                answer=sources[0].content[:500],  # Store first answer excerpt
+                sources=[s.dict() for s in sources]
+            )
         
         response_time_ms = int((time.time() - start_time) * 1000)
-        
-        citations = [
-            Citation(
-                source_title=c.get("source_title", "Unknown"),
-                source_uri=c.get("source_uri", ""),
-                excerpt=c.get("excerpt")
-            )
-            for c in result.get("citations", [])
-        ]
-        
-        if result.get("needs_escalation"):
-            logger.warning(f"Escalation needed - no citations")
+        logger.info(f"Query completed: {len(sources)} sources, {response_time_ms}ms")
         
         return QueryResponse(
-            answer=result.get("answer_text", "I don't have information about that."),
-            citations=citations,
-            found_answer=result.get("confidence", False),
+            sources=sources,
+            session_id=session_id,
+            query=request.question,
             response_time_ms=response_time_ms,
-            session_id=result.get("session_id", ""),
-            needs_escalation=result.get("needs_escalation", False),
-            has_citations=result.get("has_citations", False)
+            no_info_sources=no_info_sources
         )
         
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
     except Exception as e:
+        logger.error(f"Query failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"Query failed: {str(e)}")
-
-
-@app.get("/documents", response_model=DocumentsResponse)
-async def list_documents():
-    """
-    List documents endpoint.
-    For MVP: Documents come from Firestore, not GCS.
-    Returns empty list - documents are managed through Firestore.
-    
-    Returns:
-        DocumentsResponse with empty list (documents managed via Firestore)
-    """
-    try:
-        logger.info("Listing documents - using Firestore (empty list)")
-        # Documents come from Firestore, not GCS
-        # Return empty list for MVP
-        return DocumentsResponse(
-            documents=[],
-            count=0
-        )
-        
-    except Exception as e:
-        logger.error(f"Unexpected error listing documents: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Failed to list documents: {str(e)}")
-
-
 
 
 if __name__ == "__main__":
